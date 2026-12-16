@@ -90,6 +90,7 @@ jpeg_image *jpeg_clone(const jpeg_image *img);
 
 #ifdef JPEG_IMPLEMENTATION
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -98,14 +99,22 @@ jpeg_image *jpeg_clone(const jpeg_image *img);
  * Image Creation and Management
  * ======================================================================== */
 
+/* Both the decoder and its callers use int pixel offsets. */
+static int jpeg_valid_size(int width, int height, int channels) {
+    return width > 0 && height > 0 && channels > 0 &&
+           width <= INT_MAX / height / channels;
+}
+
 jpeg_image *jpeg_create(int width, int height, int channels) {
+    if (!jpeg_valid_size(width, height, channels)) return NULL;
+
     jpeg_image *img = (jpeg_image *)malloc(sizeof(jpeg_image));
     if (!img) return NULL;
 
     img->width = width;
     img->height = height;
     img->channels = channels;
-    img->data = (uint8_t *)calloc(width * height * channels, sizeof(uint8_t));
+    img->data = (uint8_t *)calloc((size_t)width * height, channels);
 
     if (!img->data) {
         free(img);
@@ -1175,6 +1184,7 @@ jpeg_image *jpeg_load_mem(const uint8_t *file_data, size_t file_size) {
 
             if (dec.num_components > 4 || dec.num_components < 1) goto fail;
             if (seg_len < 8 + dec.num_components * 3) goto fail;
+            if (!jpeg_valid_size(dec.width, dec.height, dec.num_components == 1 ? 1 : 3)) goto fail;
 
             dec.max_h_samp = dec.max_v_samp = 1;
 
@@ -1204,6 +1214,9 @@ jpeg_image *jpeg_load_mem(const uint8_t *file_data, size_t file_size) {
             for (int i = 0; i < dec.num_components; i++) {
                 dec.comp[i].blocks_x = dec.mcus_x * dec.comp[i].h_samp;
                 dec.comp[i].blocks_y = dec.mcus_y * dec.comp[i].v_samp;
+                /* Check padded planes before either baseline or progressive allocation. */
+                if (!jpeg_valid_size(dec.comp[i].blocks_x * 8,
+                                     dec.comp[i].blocks_y * 8, 1)) goto fail;
             }
 
             /* For progressive, allocate coefficient buffers */
@@ -1220,7 +1233,7 @@ jpeg_image *jpeg_load_mem(const uint8_t *file_data, size_t file_size) {
         pos += seg_len;
     }
 
-    if (dec.width == 0 || dec.height == 0) goto fail;
+    if (dec.num_components == 0) goto fail;  /* No frame header */
 
     /* Second pass - process DHT, DQT, DRI, and SOS markers */
     pos = 2;
@@ -1369,9 +1382,8 @@ jpeg_image *jpeg_load_mem(const uint8_t *file_data, size_t file_size) {
                 if (ns != dec.num_components) goto fail;
 
                 /* Allocate component planes */
-                int y_stride = dec.mcus_x * dec.comp[0].h_samp * 8;
-                int y_height = dec.mcus_y * dec.comp[0].v_samp * 8;
-                uint8_t *y_data = (uint8_t *)calloc(y_stride * y_height, 1);
+                int y_stride = dec.comp[0].blocks_x * 8;
+                uint8_t *y_data = (uint8_t *)calloc(dec.comp[0].blocks_y * 8, y_stride);
                 if (!y_data) goto fail;
 
                 uint8_t *cb_data = NULL;
@@ -1379,13 +1391,11 @@ jpeg_image *jpeg_load_mem(const uint8_t *file_data, size_t file_size) {
                 int cb_stride = 0, cr_stride = 0;
 
                 if (dec.num_components >= 3) {
-                    cb_stride = dec.mcus_x * dec.comp[1].h_samp * 8;
-                    int cb_height = dec.mcus_y * dec.comp[1].v_samp * 8;
-                    cb_data = (uint8_t *)calloc(cb_stride * cb_height, 1);
+                    cb_stride = dec.comp[1].blocks_x * 8;
+                    cb_data = (uint8_t *)calloc(dec.comp[1].blocks_y * 8, cb_stride);
 
-                    cr_stride = dec.mcus_x * dec.comp[2].h_samp * 8;
-                    int cr_height = dec.mcus_y * dec.comp[2].v_samp * 8;
-                    cr_data = (uint8_t *)calloc(cr_stride * cr_height, 1);
+                    cr_stride = dec.comp[2].blocks_x * 8;
+                    cr_data = (uint8_t *)calloc(dec.comp[2].blocks_y * 8, cr_stride);
 
                     if (!cb_data || !cr_data) {
                         free(y_data);
@@ -1455,7 +1465,7 @@ jpeg_image *jpeg_load_mem(const uint8_t *file_data, size_t file_size) {
 
         for (int i = 0; i < dec.num_components; i++) {
             strides[i] = dec.comp[i].blocks_x * 8;
-            planes[i] = (uint8_t *)calloc(strides[i] * dec.comp[i].blocks_y * 8, 1);
+            planes[i] = (uint8_t *)calloc(dec.comp[i].blocks_y * 8, strides[i]);
             if (!planes[i]) {
                 for (int j = 0; j < i; j++) free(planes[j]);
                 goto fail;

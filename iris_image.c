@@ -10,6 +10,7 @@
 
 #include "iris.h"
 #include "jpeg.h"
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,13 +21,17 @@
  * ======================================================================== */
 
 iris_image *iris_image_create(int width, int height, int channels) {
+    /* Pixel offsets throughout Iris are computed as int. */
+    if (width <= 0 || height <= 0 || channels <= 0 ||
+        width > INT_MAX / height / channels) return NULL;
+
     iris_image *img = (iris_image *)malloc(sizeof(iris_image));
     if (!img) return NULL;
 
     img->width = width;
     img->height = height;
     img->channels = channels;
-    img->data = (uint8_t *)calloc(width * height * channels, sizeof(uint8_t));
+    img->data = (uint8_t *)calloc((size_t)width * height, channels);
 
     if (!img->data) {
         free(img);
@@ -724,7 +729,7 @@ static iris_image *load_png(FILE *f) {
     const uint8_t expected[8] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
     if (memcmp(sig, expected, 8) != 0) return NULL;
 
-    int width = 0, height = 0, bit_depth = 0, color_type = 0, interlace = 0;
+    int width = 0, height = 0, channels = 0;
     uint8_t *idat_data = NULL;
     size_t idat_len = 0;
 
@@ -735,22 +740,45 @@ static iris_image *load_png(FILE *f) {
         if (fread(chunk_type, 1, 4, f) != 4) break;
 
         if (strcmp(chunk_type, "IHDR") == 0) {
-            width = read_be32(f);
-            height = read_be32(f);
-            bit_depth = fgetc(f);
-            color_type = fgetc(f);
+            if (chunk_len != 13 || width != 0) goto fail;
+            uint32_t w = read_be32(f);
+            uint32_t h = read_be32(f);
+            if (!w || !h || w > INT_MAX || h > INT_MAX) goto fail;
+            width = (int)w;
+            height = (int)h;
+            int bit_depth = fgetc(f);
+            int color_type = fgetc(f);
             (void)fgetc(f);  /* compression */
             (void)fgetc(f);  /* filter */
-            interlace = fgetc(f);
+            int interlace = fgetc(f);
+            if (bit_depth != 8) {
+                fprintf(stderr, "PNG error: unsupported bit depth %d (only 8-bit supported)\n", bit_depth);
+                goto fail;
+            }
+            if (interlace != 0) {
+                fprintf(stderr, "PNG error: interlaced PNGs not supported\n");
+                goto fail;
+            }
+            switch (color_type) {
+                case 0: channels = 1; break;  /* Grayscale */
+                case 2: channels = 3; break;  /* RGB */
+                case 4: channels = 2; break;  /* Grayscale + Alpha */
+                case 6: channels = 4; break;  /* RGBA */
+                default: goto fail;
+            }
+            /* Include the filter byte in each row before checking the total. */
+            if (width > (INT_MAX / height - 1) / channels) goto fail;
             fseek(f, 4, SEEK_CUR);  /* Skip CRC */
         } else if (strcmp(chunk_type, "IDAT") == 0) {
             /* Accumulate IDAT chunks */
-            idat_data = (uint8_t *)realloc(idat_data, idat_len + chunk_len);
-            if (fread(idat_data + idat_len, 1, chunk_len, f) != chunk_len) {
-                free(idat_data);
-                return NULL;
+            if (!width || chunk_len > SIZE_MAX - idat_len) goto fail;
+            if (chunk_len) {
+                uint8_t *data = realloc(idat_data, idat_len + chunk_len);
+                if (!data) goto fail;
+                idat_data = data;
+                if (fread(data + idat_len, 1, chunk_len, f) != chunk_len) goto fail;
+                idat_len += chunk_len;
             }
-            idat_len += chunk_len;
             fseek(f, 4, SEEK_CUR);  /* Skip CRC */
         } else if (strcmp(chunk_type, "IEND") == 0) {
             break;
@@ -760,37 +788,11 @@ static iris_image *load_png(FILE *f) {
         }
     }
 
-    if (width == 0 || height == 0 || !idat_data) {
-        free(idat_data);
-        return NULL;
-    }
-
-    /* Only 8-bit non-interlaced PNGs are supported */
-    if (bit_depth != 8) {
-        fprintf(stderr, "PNG error: unsupported bit depth %d (only 8-bit supported)\n", bit_depth);
-        free(idat_data);
-        return NULL;
-    }
-    if (interlace != 0) {
-        fprintf(stderr, "PNG error: interlaced PNGs not supported\n");
-        free(idat_data);
-        return NULL;
-    }
-
-    /* Determine channels from color type */
-    int channels;
-    switch (color_type) {
-        case 0: channels = 1; break;  /* Grayscale */
-        case 2: channels = 3; break;  /* RGB */
-        case 4: channels = 2; break;  /* Grayscale + Alpha */
-        case 6: channels = 4; break;  /* RGBA */
-        default:
-            free(idat_data);
-            return NULL;
-    }
+    if (!idat_data) return NULL;
 
     /* Decompress */
-    size_t raw_len = height * (1 + width * channels);
+    size_t row_bytes = 1 + (size_t)width * channels;
+    size_t raw_len = height * row_bytes;
     uint8_t *raw = inflate_zlib(idat_data, idat_len, raw_len);
     free(idat_data);
 
@@ -803,7 +805,6 @@ static iris_image *load_png(FILE *f) {
         return NULL;
     }
 
-    int row_bytes = 1 + width * channels;
     uint8_t *prev_row = NULL;
 
     for (int y = 0; y < height; y++) {
@@ -819,6 +820,10 @@ static iris_image *load_png(FILE *f) {
 
     free(raw);
     return img;
+
+fail:
+    free(idat_data);
+    return NULL;
 }
 
 /* ========================================================================
