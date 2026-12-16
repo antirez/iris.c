@@ -11,14 +11,13 @@
 #include <ctype.h>
 #include <stdint.h>
 #include "iris_kernels.h"
+#include "iris_qwen3.h"
 
 /* ========================================================================
  * Configuration
  * ======================================================================== */
 
-#define QWEN3_VOCAB_SIZE 151936
 #define QWEN3_MAX_TOKEN_LEN 256
-#define QWEN3_MAX_SEQ_LEN 512
 #define QWEN3_HASH_SIZE 300007  /* Prime > 2 * vocab_size */
 
 /* Special token IDs */
@@ -43,7 +42,7 @@ typedef struct {
     int rank;  /* Lower rank = higher priority (merge first) */
 } bpe_merge_t;
 
-typedef struct qwen3_tokenizer {
+struct qwen3_tokenizer {
     /* Vocabulary: id -> token string */
     char **vocab;
     int vocab_size;
@@ -58,7 +57,7 @@ typedef struct qwen3_tokenizer {
 
     /* Merge rank lookup: "left right" -> rank */
     int *merge_ranks;  /* Hash table: hash("left right") -> rank, or -1 */
-} qwen3_tokenizer_t;
+};
 
 /* ========================================================================
  * Byte-Level BPE Encoding Table
@@ -178,33 +177,37 @@ static const char *skip_ws(const char *p) {
     return p;
 }
 
-/* Parse a JSON string, returns allocated string, advances *p past closing quote */
-static char *parse_json_string(const char **pp) {
-    const char *p = *pp;
+/* Return the closing quote, or NULL for a truncated string or bad \u escape.
+ * Counting, skipping and decoding must agree on where the string ends. */
+static const char *json_string_end(const char *p) {
     if (*p != '"') return NULL;
     p++;
-
-    /* Find string length first (handling escapes) */
-    const char *start = p;
-    int len = 0;
     while (*p && *p != '"') {
-        if (*p == '\\' && p[1]) {
-            p += 2;
-            len++;
-        } else {
-            p++;
-            len++;
+        if (*p++ != '\\') continue;
+        if (!*p) return NULL;
+        if (*p++ == 'u') {
+            for (int i = 0; i < 4; i++) {
+                if (!isxdigit((unsigned char)*p)) return NULL;
+                p++;
+            }
         }
     }
+    return *p == '"' ? p : NULL;
+}
 
-    /* Allocate and copy */
-    char *result = malloc(len + 1);
+/* Parse a JSON string and advance past the closing quote. */
+static char *parse_json_string(const char **pp) {
+    const char *end = json_string_end(*pp);
+    if (!end) return NULL;
+    const char *p = *pp + 1;
+
+    /* Decoding an escape never produces more bytes than its source. */
+    char *result = malloc((size_t)(end - p) + 1);
     if (!result) return NULL;
 
-    p = start;
-    int i = 0;
-    while (*p && *p != '"') {
-        if (*p == '\\' && p[1]) {
+    size_t i = 0;
+    while (p < end) {
+        if (*p == '\\') {
             p++;
             switch (*p) {
                 case 'n': result[i++] = '\n'; break;
@@ -213,24 +216,19 @@ static char *parse_json_string(const char **pp) {
                 case '\\': result[i++] = '\\'; break;
                 case '"': result[i++] = '"'; break;
                 case 'u': {
-                    /* Parse \uXXXX */
-                    if (p[1] && p[2] && p[3] && p[4]) {
-                        char hex[5] = {p[1], p[2], p[3], p[4], 0};
-                        int cp = (int)strtol(hex, NULL, 16);
-                        p += 4;
-                        /* Encode as UTF-8 */
-                        if (cp < 0x80) {
-                            result[i++] = (char)cp;
-                        } else if (cp < 0x800) {
-                            result[i++] = (char)(0xC0 | (cp >> 6));
-                            result[i++] = (char)(0x80 | (cp & 0x3F));
-                            len++;  /* Need more space */
-                        } else {
-                            result[i++] = (char)(0xE0 | (cp >> 12));
-                            result[i++] = (char)(0x80 | ((cp >> 6) & 0x3F));
-                            result[i++] = (char)(0x80 | (cp & 0x3F));
-                            len += 2;
-                        }
+                    /* Four hex digits, checked by json_string_end(). */
+                    char hex[5] = {p[1], p[2], p[3], p[4], 0};
+                    int cp = (int)strtol(hex, NULL, 16);
+                    p += 4;
+                    if (cp < 0x80) {
+                        result[i++] = (char)cp;
+                    } else if (cp < 0x800) {
+                        result[i++] = (char)(0xC0 | (cp >> 6));
+                        result[i++] = (char)(0x80 | (cp & 0x3F));
+                    } else {
+                        result[i++] = (char)(0xE0 | (cp >> 12));
+                        result[i++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+                        result[i++] = (char)(0x80 | (cp & 0x3F));
                     }
                     break;
                 }
@@ -242,9 +240,7 @@ static char *parse_json_string(const char **pp) {
         }
     }
     result[i] = '\0';
-
-    if (*p == '"') p++;
-    *pp = p;
+    *pp = end + 1;
     return result;
 }
 
@@ -266,42 +262,23 @@ static int parse_json_int(const char **pp) {
 static const char *skip_json_value(const char *p) {
     p = skip_ws(p);
     if (*p == '"') {
+        p = json_string_end(p);
+        if (!p) return NULL;
         p++;
-        while (*p && *p != '"') {
-            if (*p == '\\' && p[1]) p += 2;
-            else p++;
-        }
-        if (*p == '"') p++;
-    } else if (*p == '{') {
+    } else if (*p == '{' || *p == '[') {
+        char open = *p++;
+        char close = open == '{' ? '}' : ']';
         int depth = 1;
-        p++;
         while (*p && depth > 0) {
-            if (*p == '{') depth++;
-            else if (*p == '}') depth--;
+            if (*p == open) depth++;
+            else if (*p == close) depth--;
             else if (*p == '"') {
-                p++;
-                while (*p && *p != '"') {
-                    if (*p == '\\' && p[1]) p += 2;
-                    else p++;
-                }
+                p = json_string_end(p);
+                if (!p) return NULL;
             }
             p++;
         }
-    } else if (*p == '[') {
-        int depth = 1;
-        p++;
-        while (*p && depth > 0) {
-            if (*p == '[') depth++;
-            else if (*p == ']') depth--;
-            else if (*p == '"') {
-                p++;
-                while (*p && *p != '"') {
-                    if (*p == '\\' && p[1]) p += 2;
-                    else p++;
-                }
-            }
-            p++;
-        }
+        if (depth) return NULL;
     } else {
         /* number, bool, null */
         while (*p && *p != ',' && *p != '}' && *p != ']' &&
@@ -341,6 +318,7 @@ qwen3_tokenizer_t *qwen3_tokenizer_load(const char *tokenizer_json_path) {
         return NULL;
     }
 
+    char *content = NULL;  /* Pending added token, also freed on parse errors. */
     tok->hash_size = QWEN3_HASH_SIZE;
     tok->vocab_hash = calloc(tok->hash_size, sizeof(vocab_entry_t));
     if (!tok->vocab_hash) {
@@ -374,21 +352,18 @@ qwen3_tokenizer_t *qwen3_tokenizer_load(const char *tokenizer_json_path) {
     while (*count_p && depth > 0) {
         if (*count_p == '{') depth++;
         else if (*count_p == '}') depth--;
-        else if (*count_p == '"' && depth == 1) {
-            vocab_count++;
-            /* Skip the string */
-            count_p++;
-            while (*count_p && *count_p != '"') {
-                if (*count_p == '\\' && count_p[1]) count_p += 2;
-                else count_p++;
-            }
+        else if (*count_p == '"') {
+            if (depth == 1) vocab_count++;
+            count_p = json_string_end(count_p);
+            if (!count_p) goto error;
         }
         count_p++;
     }
+    if (depth) goto error;
     /* vocab_count is the number of string keys (values are integers, not strings) */
 
-    tok->vocab_size = vocab_count;
-    tok->vocab = calloc(vocab_count + 1000, sizeof(char *));  /* Extra for added_tokens */
+    tok->vocab_size = vocab_count + 1000;  /* Extra for added_tokens */
+    tok->vocab = calloc(tok->vocab_size, sizeof(char *));
     if (!tok->vocab) goto error;
 
     /* Parse vocab entries */
@@ -397,12 +372,13 @@ qwen3_tokenizer_t *qwen3_tokenizer_load(const char *tokenizer_json_path) {
     while (*p && *p != '}') {
         if (*p == '"') {
             char *token = parse_json_string(&p);
+            if (!token) goto error;
             p = skip_ws(p);
             if (*p == ':') p++;
             p = skip_ws(p);
             int id = parse_json_int(&p);
 
-            if (token && id >= 0 && id < vocab_count + 1000) {
+            if (id >= 0 && id < tok->vocab_size) {
                 tok->vocab[id] = token;
                 vocab_hash_insert(tok->vocab_hash, tok->hash_size, token, id);
                 if (id > max_id) max_id = id;
@@ -444,14 +420,12 @@ qwen3_tokenizer_t *qwen3_tokenizer_load(const char *tokenizer_json_path) {
             depth--;
         } else if (*count_p == '"') {
             if (depth == 1) merge_count++;
-            count_p++;
-            while (*count_p && *count_p != '"') {
-                if (*count_p == '\\' && count_p[1]) count_p += 2;
-                else count_p++;
-            }
+            count_p = json_string_end(count_p);
+            if (!count_p) goto error;
         }
-        if (*count_p) count_p++;
+        count_p++;
     }
+    if (depth) goto error;
 
     tok->num_merges = merge_count;
     tok->merges = calloc(merge_count, sizeof(bpe_merge_t));
@@ -473,7 +447,8 @@ qwen3_tokenizer_t *qwen3_tokenizer_load(const char *tokenizer_json_path) {
             if (*p == '"') {
                 /* "left right": tokens never contain a literal space */
                 char *pair = parse_json_string(&p);
-                char *sp = pair ? strchr(pair, ' ') : NULL;
+                if (!pair) goto error;
+                char *sp = strchr(pair, ' ');
                 if (sp) {
                     *sp = '\0';
                     left = strdup(pair);
@@ -487,6 +462,7 @@ qwen3_tokenizer_t *qwen3_tokenizer_load(const char *tokenizer_json_path) {
                 /* Parse left string */
                 if (*p == '"') {
                     left = parse_json_string(&p);
+                    if (!left) goto error;
                 }
                 p = skip_ws(p);
                 if (*p == ',') p++;
@@ -495,6 +471,10 @@ qwen3_tokenizer_t *qwen3_tokenizer_load(const char *tokenizer_json_path) {
                 /* Parse right string */
                 if (*p == '"') {
                     right = parse_json_string(&p);
+                    if (!right) {
+                        free(left);
+                        goto error;
+                    }
                 }
 
                 /* Skip to closing ] */
@@ -546,37 +526,41 @@ qwen3_tokenizer_t *qwen3_tokenizer_load(const char *tokenizer_json_path) {
     if (p) {
         p = strchr(p, '[');
         if (p) {
-            p++;
+            p = skip_ws(p + 1);
             while (*p && *p != ']') {
                 if (*p == '{') {
                     /* Parse added token object */
-                    p++;
-                    char *content = NULL;
+                    p = skip_ws(p + 1);
                     int id = -1;
 
                     while (*p && *p != '}') {
+                        char *key = parse_json_string(&p);
+                        if (!key) goto error;
                         p = skip_ws(p);
-                        if (*p == '"') {
-                            char *key = parse_json_string(&p);
-                            p = skip_ws(p);
-                            if (*p == ':') p++;
-                            p = skip_ws(p);
+                        if (*p == ':') p++;
+                        p = skip_ws(p);
 
-                            if (key && strcmp(key, "content") == 0 && *p == '"') {
-                                content = parse_json_string(&p);
-                            } else if (key && strcmp(key, "id") == 0) {
-                                id = parse_json_int(&p);
-                            } else {
-                                p = skip_json_value(p);
+                        if (strcmp(key, "content") == 0 && *p == '"') {
+                            free(content);
+                            content = parse_json_string(&p);
+                            if (!content) {
+                                free(key);
+                                goto error;
                             }
-                            free(key);
+                        } else if (strcmp(key, "id") == 0) {
+                            id = parse_json_int(&p);
+                        } else {
+                            p = skip_json_value(p);
                         }
+                        free(key);
+                        if (!p) goto error;
                         p = skip_ws(p);
-                        if (*p == ',') p++;
+                        if (*p == ',') p = skip_ws(p + 1);
                     }
+                    if (!*p) goto error;
 
                     if (content && id >= 0) {
-                        if (id < vocab_count + 1000) {
+                        if (id < tok->vocab_size) {
                             if (!tok->vocab[id]) {
                                 tok->vocab[id] = content;
                                 vocab_hash_insert(tok->vocab_hash, tok->hash_size, content, id);
@@ -586,12 +570,16 @@ qwen3_tokenizer_t *qwen3_tokenizer_load(const char *tokenizer_json_path) {
                         }
                     }
                     free(content);
+                    content = NULL;
 
-                    if (*p == '}') p++;
+                    p++;
+                } else {
+                    goto error;
                 }
                 p = skip_ws(p);
-                if (*p == ',') p++;
+                if (*p == ',') p = skip_ws(p + 1);
             }
+            if (!*p) goto error;
         }
     }
 
@@ -606,14 +594,9 @@ qwen3_tokenizer_t *qwen3_tokenizer_load(const char *tokenizer_json_path) {
     return tok;
 
 error:
+    free(content);
     free(json);
-    if (tok) {
-        free(tok->vocab_hash);
-        free(tok->vocab);
-        free(tok->merges);
-        free(tok->merge_ranks);
-        free(tok);
-    }
+    qwen3_tokenizer_free(tok);
     return NULL;
 }
 
